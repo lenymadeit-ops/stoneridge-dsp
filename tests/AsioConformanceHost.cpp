@@ -1,6 +1,7 @@
 #include "asio/asio_abi.h"
 
 #include <windows.h>
+#include <mmsystem.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -130,11 +131,38 @@ int main() {
         CHECK(asio->createBuffers(g_bufs.data(), 2, g_bufSize, &cbs) == ASE_OK, "createBuffers(out-only) failed");
         CHECK(asio->start() == ASE_OK, "start(out-only) failed");
         const DWORD outWaitMs = std::max<DWORD>(150, static_cast<DWORD>((15.0 * g_bufSize * 1000.0) / 44100.0));
-        Sleep(outWaitMs);
+        uint64_t firstPos = 0, lastPos = 0, prevPos = 0, prevTsNs = 0;
+        bool hasPos = false;
+        const DWORD pollSteps = 10;
+        const DWORD stepMs = std::max<DWORD>(15, outWaitMs / pollSteps);
+        for (DWORD p = 0; p < pollSteps; ++p) {
+            Sleep(stepMs);
+            ASIOSamples sPos{};
+            ASIOTimeStamp tStamp{};
+            const DWORD nowTgtMs = timeGetTime();
+            CHECK(asio->getSamplePosition(&sPos, &tStamp) == ASE_OK, "getSamplePosition failed");
+            const uint64_t posVal = (static_cast<uint64_t>(sPos.hi) << 32) | sPos.lo;
+            const uint64_t tsNs   = (static_cast<uint64_t>(tStamp.hi) << 32) | tStamp.lo;
+            const uint64_t tsMs   = tsNs / 1000000ULL;
+            const int64_t  diffMs = static_cast<int64_t>(tsMs) - static_cast<int64_t>(nowTgtMs);
+            CHECK(std::llabs(diffMs) < 250, "getSamplePosition tStamp not aligned to Windows timeGetTime() epoch");
+            if (hasPos) {
+                CHECK(posVal >= prevPos, "getSamplePosition sPos jumped backwards");
+                CHECK(tsNs >= prevTsNs, "getSamplePosition tStamp jumped backwards");
+            } else {
+                firstPos = posVal;
+                hasPos = true;
+            }
+            prevPos = posVal;
+            prevTsNs = tsNs;
+            lastPos = posVal;
+        }
+        CHECK(lastPos > firstPos, "getSamplePosition did not advance during playback");
         CHECK(asio->stop() == ASE_OK, "stop(out-only) failed");
         CHECK(asio->disposeBuffers() == ASE_OK, "disposeBuffers(out-only) failed");
         CHECK(g_cbCount.load() >= 10, "Output-only callbacks too low");
-        std::cout << "[COM] Output-only mode OK (" << g_cbCount.load() << " callbacks in " << outWaitMs << "ms)\n";
+        std::cout << "[COM] Output-only + Driver Playback Tracking OK (" << g_cbCount.load()
+                  << " callbacks, pos delta=" << (lastPos - firstPos) << " smp)\n";
     }
 
     // DAW Quirk 4: 12x Rapid Full-Duplex Start/Stop Endurance (checks handle leaks & clean teardown)

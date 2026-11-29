@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/IAudioStreamBackend.h"
+#include "engine/AsioClockTracker.h"
 #include "engine/AsioHostBridge.h"
 #include "dsp/ControlRoomMonitor.h"
 #include "dsp/DacConditioner.h"
@@ -145,7 +146,7 @@ private:
     std::thread           m_audioThread;
     std::atomic<bool>     m_running{false};
     std::atomic<uint64_t> m_sampleCounter{0};
-    std::atomic<uint64_t> m_lastTimestampNs{0};
+    AsioClockTracker      m_clockTracker;
     std::atomic<uint32_t> m_captureUnderruns{0};
     std::atomic<uint32_t> m_captureTrims{0};
     DWORD                 m_lastPinStatus = 0;

@@ -520,8 +520,9 @@ void* WdmKsStream::GetAsioBufferPtr(bool isInput, uint32_t channel, uint32_t dou
 }
 
 void WdmKsStream::GetSamplePosition(uint64_t& outSamples, uint64_t& outSystemTimeNs) const noexcept {
-    outSamples      = m_sampleCounter.load(std::memory_order_acquire);
-    outSystemTimeNs = m_lastTimestampNs.load(std::memory_order_acquire);
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    m_clockTracker.QueryPosition(static_cast<uint64_t>(nowQpc.QuadPart), outSamples, outSystemTimeNs);
 }
 
 bool WdmKsStream::SubmitRenderIrp(IrpSlot& slot) {
@@ -658,6 +659,11 @@ bool WdmKsStream::Start() {
         return false;
     }
 
+    LARGE_INTEGER startQpc{};
+    QueryPerformanceCounter(&startQpc);
+    m_clockTracker.Start(m_sampleRate, m_bufferSize, m_qpcFreq,
+                         static_cast<uint64_t>(startQpc.QuadPart), timeGetTime());
+
     m_running.store(true, std::memory_order_release);
     if (m_sharedState) {
         m_sharedState->streamRunning.store(true, std::memory_order_relaxed);
@@ -677,6 +683,7 @@ void WdmKsStream::Stop() {
     if (m_audioThread.joinable()) {
         m_audioThread.join();
     }
+    m_clockTracker.Stop();
 
     CancelAndDrainPins();
     m_timerScope.Release();
@@ -750,8 +757,8 @@ void WdmKsStream::AudioThreadMain() {
 
         LARGE_INTEGER wakeQpc{};
         QueryPerformanceCounter(&wakeQpc);
-        const uint64_t nowNs = (wakeQpc.QuadPart * 1000000000ULL) / m_qpcFreq;
-        m_lastTimestampNs.store(nowNs, std::memory_order_release);
+        const uint64_t samplePos = m_sampleCounter.load(std::memory_order_relaxed);
+        const uint64_t nowNs = m_clockTracker.OnBlockStart(samplePos, static_cast<uint64_t>(wakeQpc.QuadPart));
 
         const double elapsedUs = (static_cast<double>(wakeQpc.QuadPart - prevWakeQpc.QuadPart) * 1000000.0) / m_qpcFreq;
         prevWakeQpc = wakeQpc;
@@ -818,7 +825,6 @@ void WdmKsStream::AudioThreadMain() {
         }
 
         // 3. Shared DSP + ASIO bufferSwitchTimeInfo + Direct Monitor dispatch
-        const uint64_t samplePos = m_sampleCounter.load(std::memory_order_relaxed);
         const auto disp = ProcessAsioHostBlock(
             m_sharedState, m_inputDsp,
             inL, inR,
@@ -883,12 +889,16 @@ void WdmKsStream::AudioThreadMain() {
                     std::memset(extraSlot.pcm.data(), 0, extraSlot.pcm.size());
                     if (SubmitRenderIrp(extraSlot)) {
                         ++m_activeIrpCount;
+                        m_outputLatencySamples = m_bufferSize * m_activeIrpCount;
                         m_sharedState->activeIrpCount.store(m_activeIrpCount, std::memory_order_relaxed);
-                        const float newOutMs = static_cast<float>((m_bufferSize * m_activeIrpCount * 1000.0) / m_sampleRate);
+                        const float newOutMs = static_cast<float>((m_outputLatencySamples * 1000.0) / m_sampleRate);
                         m_sharedState->outputLatencyMs.store(newOutMs, std::memory_order_relaxed);
                         m_sharedState->roundTripLatencyMs.store(
                             m_sharedState->inputLatencyMs.load(std::memory_order_relaxed) + newOutMs,
                             std::memory_order_relaxed);
+                        if (m_callbacks && m_callbacks->asioMessage) {
+                            m_callbacks->asioMessage(kAsioLatenciesChanged, 0, nullptr, nullptr);
+                        }
                     }
                     highLoadStreak = 0;
                 }

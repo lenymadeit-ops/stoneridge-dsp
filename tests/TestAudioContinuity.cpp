@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 #include "dsp/InputProcessor.h"
+#include "engine/AsioClockTracker.h"
 #include "engine/AudioFormatConvert.h"
 
 #include <cmath>
@@ -74,4 +75,57 @@ TEST_CASE("AVX2 Direct Monitor Blend and Peak Detector parity across odd frame c
         const float avxPeak = stoneridge::ComputeStereoPeakAvx2(dstL.data(), dstR.data(), frames);
         REQUIRE(avxPeak == Catch::Approx(refPeak).margin(1e-5f));
     }
+}
+
+TEST_CASE("AsioClockTracker overflow-safe QPC, timeGetTime anchor, and monotonic interpolation", "[continuity][clock]") {
+    constexpr uint64_t kQpcFreq = 10000000ULL; // 10 MHz Windows QPC
+
+    // 1. Overflow immunity well past the old 30.7-minute (18.4e9 ticks) uint64_t wrap cliff
+    constexpr uint64_t k500HoursTicks = 500ULL * 3600ULL * kQpcFreq; // 1.8e13 ticks
+    const uint64_t ns500h = stoneridge::QpcTicksToNs(k500HoursTicks + 12345ULL, kQpcFreq);
+    REQUIRE(ns500h == 500ULL * 3600ULL * 1000000000ULL + 1234500ULL);
+
+    // 2. Smooth sub-block interpolation & strict monotonicity under early/late USB IRP jitter
+    constexpr double kRate = 44100.0;
+    constexpr uint32_t kBuf = 96u;
+    constexpr uint32_t kStartTgtMs = 145725900u; // ~40.5 hours uptime
+    const uint64_t startQpc = 1457259000000ULL;
+    const uint64_t blockTicks = static_cast<uint64_t>((static_cast<double>(kBuf) * kQpcFreq) / kRate + 0.5);
+
+    stoneridge::AsioClockTracker tracker;
+    tracker.Start(kRate, kBuf, kQpcFreq, startQpc, kStartTgtMs);
+
+    uint64_t prevSamples = 0;
+    uint64_t prevNs = 0;
+    uint64_t curQpc = startQpc;
+
+    // Simulate 20 blocks with alternating early (-30%) and late (+60%) USB IRP wakeup jitter
+    const double jitterScale[] = { 1.0, 0.7, 1.6, 0.8, 1.3, 0.9, 1.4, 1.0 };
+    for (uint32_t b = 0; b < 20u; ++b) {
+        const uint64_t blockSamplePos = static_cast<uint64_t>(b) * kBuf;
+        const uint64_t cbNs = tracker.OnBlockStart(blockSamplePos, curQpc);
+        const uint64_t expectedAnchorNs = static_cast<uint64_t>(kStartTgtMs) * 1000000ULL
+            + stoneridge::QpcTicksToNs(curQpc - startQpc, kQpcFreq);
+        REQUIRE(cbNs == expectedAnchorNs);
+
+        const uint64_t stepTicks = static_cast<uint64_t>(blockTicks * jitterScale[b % 8u]);
+        // Query 4 sub-block points per period (like FL Studio Driver playback tracking)
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const uint64_t queryQpc = curQpc + (stepTicks * q) / 4u;
+            uint64_t sPos = 0, tNs = 0;
+            tracker.QueryPosition(queryQpc, sPos, tNs);
+            REQUIRE(sPos >= prevSamples);
+            REQUIRE(tNs >= prevNs);
+            // Must never overshoot the end of the current block
+            REQUIRE(sPos <= blockSamplePos + kBuf);
+            prevSamples = sPos;
+            prevNs = tNs;
+        }
+        curQpc += stepTicks;
+    }
+
+    // Verify smooth sub-block progress actually occurred (> 19 blocks advanced)
+    REQUIRE(prevSamples >= 19u * kBuf);
+    REQUIRE(prevNs > static_cast<uint64_t>(kStartTgtMs) * 1000000ULL);
+    tracker.Stop();
 }

@@ -316,8 +316,9 @@ void* WasapiExclusiveStream::GetAsioBufferPtr(bool isInput, uint32_t channel, ui
 }
 
 void WasapiExclusiveStream::GetSamplePosition(uint64_t& outSamples, uint64_t& outSystemTimeNs) const noexcept {
-    outSamples      = m_sampleCounter.load(std::memory_order_acquire);
-    outSystemTimeNs = m_lastTimestampNs.load(std::memory_order_acquire);
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    m_clockTracker.QueryPosition(static_cast<uint64_t>(nowQpc.QuadPart), outSamples, outSystemTimeNs);
 }
 
 bool WasapiExclusiveStream::Start() {
@@ -351,6 +352,11 @@ bool WasapiExclusiveStream::Start() {
         return false;
     }
 
+    LARGE_INTEGER startQpc{};
+    QueryPerformanceCounter(&startQpc);
+    m_clockTracker.Start(m_sampleRate, m_bufferSize, m_qpcFreq,
+                         static_cast<uint64_t>(startQpc.QuadPart), timeGetTime());
+
     m_running.store(true, std::memory_order_release);
     if (m_sharedState) {
         m_sharedState->streamRunning.store(true, std::memory_order_relaxed);
@@ -370,6 +376,7 @@ void WasapiExclusiveStream::Stop() {
     if (m_audioThread.joinable()) {
         m_audioThread.join();
     }
+    m_clockTracker.Stop();
 
     if (m_renderClient) m_renderClient->Stop();
     if (m_captureClient) m_captureClient->Stop();
@@ -459,8 +466,8 @@ void WasapiExclusiveStream::AudioThreadMain() {
 
         LARGE_INTEGER wakeQpc{};
         QueryPerformanceCounter(&wakeQpc);
-        const uint64_t nowNs = (wakeQpc.QuadPart * 1000000000ULL) / m_qpcFreq;
-        m_lastTimestampNs.store(nowNs, std::memory_order_release);
+        const uint64_t samplePos = m_sampleCounter.load(std::memory_order_relaxed);
+        const uint64_t nowNs = m_clockTracker.OnBlockStart(samplePos, static_cast<uint64_t>(wakeQpc.QuadPart));
 
         const double elapsedUs = (static_cast<double>(wakeQpc.QuadPart - prevWakeQpc.QuadPart) * 1000000.0) / m_qpcFreq;
         prevWakeQpc = wakeQpc;
@@ -496,7 +503,6 @@ void WasapiExclusiveStream::AudioThreadMain() {
             inR[i] = lastCapR;
         }
 
-        const uint64_t samplePos = m_sampleCounter.load(std::memory_order_relaxed);
         const auto disp = ProcessAsioHostBlock(
             m_sharedState, m_inputDsp,
             inL, inR,

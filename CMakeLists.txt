@@ -72,6 +72,7 @@ add_library(StoneridgeCore STATIC
     src/vocal/VoiceLoopBuffer.h
     src/vocal/WdfPultecEq.h
     src/engine/AdaptiveDriftResampler.h
+    src/engine/AsioClockTracker.h
     src/engine/AsioHostBridge.h
     src/engine/AudioFormatConvert.h
     src/engine/IAudioStreamBackend.h
@@ -196,7 +197,7 @@ add_executable(AsioConformanceHost
     tests/AsioConformanceHost.cpp
 )
 target_include_directories(AsioConformanceHost PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AsioConformanceHost PRIVATE ole32 user32)
+target_link_libraries(AsioConformanceHost PRIVATE ole32 user32 winmm)
 
 # Head-to-Head COM ASIO Shootout: Stoneridge ASIO vs. ASIO4ALL v2
 add_executable(ShootoutBench
